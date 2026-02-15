@@ -1,0 +1,48 @@
+# 表は常に tables で書く。結果①②③を付けるブロックのキーは expected（英語推奨）。
+
+sheet_name: "HL試験書"
+
+tables:
+  - reference: "HL-ST-001"
+    test_cases:
+      - 事前準備:
+          状態: "ログイン済み"
+          データ: "USER_01"
+        環境:
+          ロール: "一般"
+          対象: "本番"
+        入力:
+          UserID: "user1"
+          Password: "pass123"
+        expected:
+          Screen: "トップ画面が表示されること"
+          Message: ""
+          DB: "セッションが1件登録されること"
+
+      - 事前準備:
+          状態: "未ログイン"
+          データ: ""
+        環境:
+          ロール: "一般"
+          対象: "本番"
+        入力:
+          UserID: ""
+          Password: ""
+        expected:
+          Screen: "ログイン画面のまま"
+          Message: "「ユーザーIDは必須です」と表示されること"
+          DB: "変更なし"
+
+      - 事前準備:
+          状態: "ログイン済み（管理者）"
+          データ: "ADMIN_01"
+        環境:
+          ロール: "管理者"
+          対象: "本番"
+        入力:
+          UserID: "admin"
+          Password: "admin456"
+        expected:
+          Screen: "管理メニューが表示されること"
+          Message: ""
+          DB: "セッションが1件追加されること"
