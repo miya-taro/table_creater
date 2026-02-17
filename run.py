@@ -31,6 +31,8 @@ RESULT_BLOCK_BG = "E2EFDA"
 RESULT_OK_BG, RESULT_OK_FONT = "C6EFCE", "006100"
 RESULT_NG_BG, RESULT_NG_FONT = "FFC7CE", "9C0006"
 RESULT_INVALID_BG, RESULT_INVALID_FONT = "D9D9D9", "404040"
+EMPTY_EXPECTED_BG = "B8B8B8"
+EMPTY_EXPECTED_FONT = "707070"
 DATA_FONT_SIZE = 9
 _THIN = Side(style="thin", color="000000")
 DEFAULT_BORDER = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
@@ -57,18 +59,19 @@ class ToolConfig:
             expected_key=str(d.get("expected_key", "expected")),
         )
 
-RESULT_STATUS_VALUES = ("OK", "NG", "未実施", "無効")
+RESULT_STATUS_VALUES = ("OK", "NG", "未実施", "-")
 
+# block は (group, block_name)。2階層のとき group は ""
 @dataclass
 class TestCase:
-    blocks: dict[str, dict[str, Any]] = field(default_factory=dict)
-    footnote_keys: dict[str, set[str]] = field(default_factory=dict)
+    blocks: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    footnote_keys: dict[tuple[str, str], set[str]] = field(default_factory=dict)
     execution_info: dict[str, Any] = field(default_factory=dict)
     result_status: Any = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if isinstance(self.result_status, list) and self.result_status:
-            self.result_status = [s if s in ("OK", "NG", "無効") else "" for s in self.result_status]
+            self.result_status = [("-" if s == "無効" else s) if s in ("OK", "NG", "-", "無効") else "" for s in self.result_status]
         elif self.result_status not in (None, "") and not (isinstance(self.result_status, list) and len(self.result_status) == 0):
             if self.result_status not in RESULT_STATUS_VALUES and str(self.result_status).strip():
                 self.result_status = "未実施"
@@ -92,21 +95,37 @@ def _resolve_block_value(raw: Any) -> tuple[dict[str, Any], set[str]]:
             resolved[k] = str(v).strip() if v is not None else ""
     return resolved, footnote_keys
 
+def _is_group(val: dict) -> bool:
+    """値が「グループ: { ブロック: { 項目: 値 } }」のネストなら True"""
+    if not val or not isinstance(val, dict):
+        return False
+    return all(isinstance(vv, dict) for vv in val.values())
+
 def parse_test_cases(data: list[dict[str, Any]]) -> list[TestCase]:
     cases = []
     for row in data:
-        blocks, footnote_keys = {}, {}
+        blocks: dict[tuple[str, str], dict[str, Any]] = {}
+        footnote_keys: dict[tuple[str, str], set[str]] = {}
         for k, v in row.items():
             if k in ("execution_info", "result_status", "ExecutionInfo", "ResultStatus"):
                 continue
-            if isinstance(v, dict):
+            if not isinstance(v, dict):
+                continue
+            if _is_group(v):
+                for block_name, block_content in v.items():
+                    if not isinstance(block_content, dict):
+                        continue
+                    resolved, fn_set = _resolve_block_value(block_content)
+                    blocks[(k, block_name)] = resolved
+                    if fn_set:
+                        footnote_keys[(k, block_name)] = fn_set
+            else:
                 resolved, fn_set = _resolve_block_value(v)
-                blocks[k] = resolved
+                blocks[("", k)] = resolved
                 if fn_set:
-                    footnote_keys[k] = fn_set
+                    footnote_keys[("", k)] = fn_set
         ei = row.get("execution_info") or row.get("ExecutionInfo") or {}
-        if not isinstance(ei, dict):
-            ei = {}
+        ei = ei if isinstance(ei, dict) else {}
         rs = row.get("result_status") or row.get("ResultStatus")
         rs = [str(s).strip() or "" for s in rs] if isinstance(rs, list) else (str(rs).strip() if rs is not None else [])
         cases.append(TestCase(blocks=blocks, footnote_keys=footnote_keys, execution_info=ei, result_status=rs))
@@ -121,7 +140,7 @@ RESULT_FIXED_COLUMNS = ("確認者", "確認日")
 CIRCLED_NUMBERS = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
 MAX_COLS_PER_ITEM = 6
 EXPECTED_FOOTNOTE_THRESHOLD = 80
-RESULT_DROPDOWN_VALUES = ("OK", "NG", "無効")
+RESULT_DROPDOWN_VALUES = ("OK", "NG", "-")
 DISPLAY_WIDTH_PER_COL = 5.0
 LINE_HEIGHT_PT = 12.0
 MIN_ROW_HEIGHT = 12.75
@@ -138,71 +157,159 @@ def _display_width(s: str) -> float:
         w += 2.0 if ea in ("F", "W", "A") else 1.0
     return w
 
-def _collect_column_keys(cases: list[TestCase], config: ToolConfig) -> dict[str, list[str]]:
-    order, seen = {}, {}
+def _collect_column_keys(cases: list[TestCase], config: ToolConfig) -> tuple[list[tuple[str, str]], dict[tuple[str, str], list[str]]]:
+    """(block_order, key_order)。block_order は (group, block) の出現順。"""
+    order: dict[tuple[str, str], list[str]] = {}
+    seen: dict[tuple[str, str], set[str]] = {}
+    block_order: list[tuple[str, str]] = []
     for case in cases:
-        for block_name, block_dict in case.blocks.items():
-            if block_name not in order:
-                order[block_name], seen[block_name] = [], set()
+        for block_key, block_dict in case.blocks.items():
+            if block_key not in order:
+                order[block_key], seen[block_key] = [], set()
+                block_order.append(block_key)
             for col_key in block_dict:
-                if col_key not in seen[block_name]:
-                    seen[block_name].add(col_key)
-                    order[block_name].append(col_key)
-    return order
+                if col_key not in seen[block_key]:
+                    seen[block_key].add(col_key)
+                    order[block_key].append(col_key)
+    return block_order, order
 
-def _calc_item_col_counts(cases: list[TestCase], key_order: dict, config: ToolConfig) -> dict[tuple[str, str], int]:
-    max_width = {}
+def _calc_item_col_counts(cases: list[TestCase], key_order: dict[tuple[str, str], list[str]], config: ToolConfig) -> dict[tuple[tuple[str, str], str], int]:
+    max_width: dict[tuple[tuple[str, str], str], float] = {}
     ek = config.expected_key
-    for block, keys in key_order.items():
-        if block == ek:
+    for block_key, keys in key_order.items():
+        if block_key[1] == ek:  # block name
             continue
         for k in keys:
-            max_width[(block, k)] = _display_width(k)
+            max_width[(block_key, k)] = _display_width(k)
     for case in cases:
-        for block, block_dict in case.blocks.items():
+        for block_key, block_dict in case.blocks.items():
             for k, v in block_dict.items():
-                key = (block, k)
+                key = (block_key, k)
                 max_width[key] = max(max_width.get(key, 0), _display_width(_str_val(v)))
     return {key: min(MAX_COLS_PER_ITEM, max(2, math.ceil(w / DISPLAY_WIDTH_PER_COL))) for key, w in max_width.items()}
 
-def _build_column_layout(config: ToolConfig, key_order: dict, item_col_counts: dict, expected_count: int) -> list[tuple[str, str, str, bool]]:
-    layout = [("test_id", "No", BLOCK_NAMES["test_id"], True)]
+def _build_column_layout(
+    config: ToolConfig,
+    block_order: list[tuple[str, str]],
+    key_order: dict[tuple[str, str], list[str]],
+    item_col_counts: dict,
+    expected_block_key: tuple[str, str] | None,
+    expected_keys: list[str],
+) -> list[tuple[str, str, tuple[str, str], str, str, bool]]:
+    """layout: (group, block_name, block_key, logical_name, display_name, is_data)。block_key=(group, block_name)。"""
+    layout: list[tuple[str, str, tuple[str, str], str, str, bool]] = []
+    layout.append(("", "test_id", ("", "test_id"), "No", BLOCK_NAMES["test_id"], True))
 
-    def add_block(block: str, keys: list[str]) -> None:
+    def add_block(block_key: tuple[str, str], keys: list[str]) -> None:
+        g, bn = block_key
         for k in keys:
-            cols = item_col_counts.get((block, k), 2)
-            layout.append((block, k, k, True))
+            cols = item_col_counts.get((block_key, k), 2)
+            layout.append((g, bn, block_key, k, k, True))
             for _ in range(cols - 1):
-                layout.append((block, k, "", False))
+                layout.append((g, bn, block_key, k, "", False))
 
     ek = config.expected_key
-    for bn in key_order:
-        if bn == ek:
-            continue
-        add_block(bn, key_order[bn])
-    if ek in key_order:
-        add_block(ek, key_order[ek])
+    # 同じグループが1行目で1つにまとまるよう、グループ順で並べてから追加
+    order_idx = {b: i for i, b in enumerate(block_order)}
+
+    def block_sort_key(bk: tuple[str, str]) -> tuple[str, int]:
+        return (bk[0], order_idx.get(bk, 0))
+
+    non_expected = sorted((b for b in block_order if b[1] != ek), key=block_sort_key)
+    for block_key in non_expected:
+        add_block(block_key, key_order[block_key])
+
+    # 確認項目（expected）は複数あっても1つに統合して出す
+    if expected_block_key and expected_keys:
+        add_block(expected_block_key, expected_keys)
     for col in RESULT_FIXED_COLUMNS:
-        layout.append(("result", col, col, True))
-        layout.append(("result", col, "", False))
-    for i in range(expected_count):
+        layout.append(("", "result", ("", "result"), col, col, True))
+        layout.append(("", "result", ("", "result"), col, "", False))
+    for i in range(len(expected_keys)):
         label = f"結果{CIRCLED_NUMBERS[i]}" if i < len(CIRCLED_NUMBERS) else f"結果{i+1}"
-        layout.append(("result", label, label, True))
-        layout.append(("result", label, "", False))
+        layout.append(("", "result", ("", "result"), label, label, True))
+        layout.append(("", "result", ("", "result"), label, "", False))
     return layout
 
-def _block_ranges(layout: list) -> list[tuple[str, int, int]]:
+def _merge_expected_keys(
+    block_order: list[tuple[str, str]],
+    key_order: dict[tuple[str, str], list[str]],
+    expected_key: str,
+) -> list[str]:
+    """表内に出現する expected の子キーを、出現順でユニークに統合する。"""
+    seen: set[str] = set()
+    merged: list[str] = []
+    for bk in block_order:
+        if bk[1] != expected_key:
+            continue
+        for k in key_order.get(bk, []):
+            if k not in seen:
+                seen.add(k)
+                merged.append(k)
+    return merged
+
+def _choose_expected_display_group(block_order: list[tuple[str, str]], expected_key: str) -> str:
+    """
+    確認項目（expected）を Excel 上でどのグループに属する扱いにするか決める。
+
+    - 表内に expected の「直下（group==\"\"）」が1つでもある → 2階層に寄せて group は空（= 3段に見えないようにする）
+    - 直下が無く、グループ配下のみ → 最初に出現したグループ名を使う
+    """
+    has_flat = False
+    first_group = ""
+    for g, bn in block_order:
+        if bn != expected_key:
+            continue
+        if not g:
+            has_flat = True
+        elif not first_group:
+            first_group = g
+    if has_flat:
+        return ""
+    return first_group
+
+def _get_expected_source_block_key(case: TestCase, expected_key: str, preferred: tuple[str, str]) -> tuple[str, str] | None:
+    """preferred が無ければ、case 内の expected ブロック（あれば）を返す。"""
+    if preferred in case.blocks:
+        return preferred
+    for bk in case.blocks.keys():
+        if bk[1] == expected_key:
+            return bk
+    return None
+
+def _block_ranges(layout: list) -> tuple[list[tuple[str, int, int]] | None, list[tuple[tuple[str, str], int, int]]]:
+    """(ranges_row1 by group, ranges_row2 by block_key)。2行ヘッダ時は ranges_row1 は None。"""
     if not layout:
-        return []
-    ranges, start, prev = [], 1, layout[0][0]
+        return None, []
+    has_groups = any(layout[i][0] for i in range(len(layout)))
+    ranges2: list[tuple[tuple[str, str], int, int]] = []
+    start2, prev2 = 1, layout[0][2]
     for i in range(1, len(layout) + 1):
         if i == len(layout):
-            ranges.append((prev, start, i))
+            ranges2.append((prev2, start2, i))
             break
-        if layout[i][0] != prev:
-            ranges.append((prev, start, i))
-            start, prev = i + 1, layout[i][0]
-    return ranges
+        if layout[i][2] != prev2:
+            ranges2.append((prev2, start2, i))
+            start2, prev2 = i + 1, layout[i][2]
+    if not has_groups:
+        return None, ranges2
+    ranges1_raw: list[tuple[str, int, int]] = []
+    start1, prev1 = 1, layout[0][0]
+    for i in range(1, len(layout) + 1):
+        if i == len(layout):
+            ranges1_raw.append((prev1, start1, i))
+            break
+        if layout[i][0] != prev1:
+            ranges1_raw.append((prev1, start1, i))
+            start1, prev1 = i + 1, layout[i][0]
+    # 隣接する同じグループ名を1つにまとめる（1行目で重複表示しない）
+    ranges1: list[tuple[str, int, int]] = []
+    for group, start, end in ranges1_raw:
+        if ranges1 and ranges1[-1][0] == group and ranges1[-1][2] == start:
+            ranges1[-1] = (group, ranges1[-1][1], end)
+        else:
+            ranges1.append((group, start, end))
+    return ranges1, ranges2
 
 def _header_fill_font(block: str, expected_key: str) -> tuple:
     if block == expected_key:
@@ -211,35 +318,83 @@ def _header_fill_font(block: str, expected_key: str) -> tuple:
         return fill_result_block_default(), font_header()
     return fill_default_header(), font_header()
 
-def _write_header_rows(ws: Worksheet, layout: list, ranges: list, start_row: int, col_offset: int, expected_key: str) -> None:
-    row1, row2 = start_row, start_row + 1
-    for block, start, end in ranges:
+def _write_header_rows(
+    ws: Worksheet,
+    layout: list,
+    ranges1: list[tuple[str, int, int]] | None,
+    ranges2: list[tuple[tuple[str, str], int, int]],
+    start_row: int,
+    col_offset: int,
+    expected_key: str,
+) -> None:
+    row1 = start_row
+    row2 = start_row + 1
+    row3 = start_row + 2 if ranges1 else start_row + 1
+    block_row = row2 if ranges1 else row1
+    item_row = row3 if ranges1 else row2
+
+    groups_with_expected: set[str] = set()
+    if ranges1:
+        for bk, _, _ in ranges2:
+            g, bn = bk
+            if g and bn == expected_key:
+                groups_with_expected.add(g)
+        for group, start, end in ranges1:
+            if group == "":
+                continue
+            s, e = start + col_offset, end + col_offset
+            if s < e:
+                ws.merge_cells(start_row=row1, start_column=s, end_row=row1, end_column=e)
+            cell = ws.cell(row=row1, column=s, value=group or "")
+            if group in groups_with_expected:
+                cell.fill, cell.font, cell.border = fill_expected_block(), font_header(), DEFAULT_BORDER
+            else:
+                cell.fill, cell.font, cell.border = fill_default_header(), font_header(), DEFAULT_BORDER
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    for block_key, start, end in ranges2:
         s, e = start + col_offset, end + col_offset
-        label = "確認項目" if block == expected_key else BLOCK_NAMES.get(block, block)
-        if block == "test_id":
-            ws.merge_cells(start_row=row1, start_column=s, end_row=row2, end_column=e)
+        block_name = block_key[1]
+        group = block_key[0]
+        label = "確認項目" if block_name == expected_key else BLOCK_NAMES.get(block_name, block_name)
+        if block_name == "test_id":
+            if ranges1:
+                ws.merge_cells(start_row=row1, start_column=s, end_row=row3, end_column=e)
+                cell = ws.cell(row=row1, column=s, value=label)
+            else:
+                ws.merge_cells(start_row=block_row, start_column=s, end_row=item_row, end_column=e)
+                cell = ws.cell(row=block_row, column=s, value=label)
+        elif ranges1 and group == "":
+            ws.merge_cells(start_row=row1, start_column=s, end_row=row1, end_column=e)
             cell = ws.cell(row=row1, column=s, value=label)
         else:
             if s < e:
-                ws.merge_cells(start_row=row1, start_column=s, end_row=row1, end_column=e)
-            cell = ws.cell(row=row1, column=s, value=label)
-        fill, font = _header_fill_font(block, expected_key)
+                ws.merge_cells(start_row=block_row, start_column=s, end_row=block_row, end_column=e)
+            cell = ws.cell(row=block_row, column=s, value=label)
+        fill, font = _header_fill_font(block_name, expected_key)
         cell.fill, cell.font, cell.border = fill, font, DEFAULT_BORDER
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
     i = 0
     while i < len(layout):
-        block, logical_name, display_name, is_data = layout[i]
+        group, block_name, block_key, logical_name, display_name, is_data = layout[i]
         col_1 = i + 1 + col_offset
-        if block == "test_id" or not is_data:
+        if block_name == "test_id" or not is_data:
             i += 1
             continue
         span, j = 1, i + 1
-        while j < len(layout) and layout[j][0] == block and layout[j][1] == logical_name and not layout[j][3]:
+        while j < len(layout) and layout[j][2] == block_key and layout[j][3] == logical_name and not layout[j][5]:
             span, j = span + 1, j + 1
-        if span > 1:
-            ws.merge_cells(start_row=row2, start_column=col_1, end_row=row2, end_column=col_1 + span - 1)
-        cell = ws.cell(row=row2, column=col_1, value=display_name)
-        fill, font = _header_fill_font(block, expected_key)
+        if ranges1 and group == "":
+            if span > 1:
+                ws.merge_cells(start_row=block_row, start_column=col_1, end_row=item_row, end_column=col_1 + span - 1)
+            else:
+                ws.merge_cells(start_row=block_row, start_column=col_1, end_row=item_row, end_column=col_1)
+            cell = ws.cell(row=block_row, column=col_1, value=display_name)
+        else:
+            # 項目行の横結合は _apply_cell_merges でヘッダ〜データ一括適用するためここでは行わない
+            cell = ws.cell(row=item_row, column=col_1, value=display_name)
+        fill, font = _header_fill_font(block_name, expected_key)
         cell.fill, cell.font, cell.border = fill, font, DEFAULT_BORDER
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         i = j
@@ -249,7 +404,7 @@ def _add_conditional_formatting(ws: Worksheet, result_col: int, first_row: int, 
     col = get_column_letter(result_col)
     rng = f"{col}{first_row}:{col}{last_row}"
     base = f"{col}{first_row}"
-    for val, bg, fg in [("OK", RESULT_OK_BG, RESULT_OK_FONT), ("NG", RESULT_NG_BG, RESULT_NG_FONT), ("無効", RESULT_INVALID_BG, RESULT_INVALID_FONT)]:
+    for val, bg, fg in [("OK", RESULT_OK_BG, RESULT_OK_FONT), ("NG", RESULT_NG_BG, RESULT_NG_FONT), ("-", RESULT_INVALID_BG, RESULT_INVALID_FONT)]:
         ws.conditional_formatting.add(rng, FormulaRule(formula=[f'={base}="{val}"'], fill=_fill(bg), font=Font(color=fg)))
 
 def _get_merged_span(ws: Worksheet, row: int, col: int) -> int:
@@ -274,16 +429,17 @@ def _calc_row_height(ws: Worksheet, row_idx: int, max_col: int) -> float:
     return max(MIN_ROW_HEIGHT, max_lines * LINE_HEIGHT_PT)
 
 def _apply_cell_merges(ws: Worksheet, layout: list, first_row: int, last_row: int, col_offset: int) -> None:
+    """同一項目で複数列にまたがるセルを横方向に結合する。first_row〜last_row（項目行〜最終データ行）が対象。"""
     item_info = []
     i = 0
     while i < len(layout):
-        block, logical_name, _, is_data = layout[i]
-        if block == "test_id" or not is_data:
+        block_key, logical_name, is_data = layout[i][2], layout[i][3], layout[i][5]
+        if layout[i][1] == "test_id" or not is_data:
             i += 1
             continue
         col_1 = i + 1 + col_offset
         span, j = 1, i + 1
-        while j < len(layout) and layout[j][0] == block and layout[j][1] == logical_name and not layout[j][3]:
+        while j < len(layout) and layout[j][2] == block_key and layout[j][3] == logical_name and not layout[j][5]:
             span, j = span + 1, j + 1
         item_info.append((col_1, span))
         i = j
@@ -332,18 +488,24 @@ def _build_table_at_row(ws: Worksheet, cases: list[TestCase], config: ToolConfig
         return offset_row, []
 
     col_off = TABLE_COL_OFFSET
-    key_order = _collect_column_keys(cases, config)
-    expected_count = len(key_order.get(config.expected_key, []))
+    block_order, key_order = _collect_column_keys(cases, config)
+    expected_keys = _merge_expected_keys(block_order, key_order, config.expected_key)
+    expected_group = _choose_expected_display_group(block_order, config.expected_key)
+    expected_block_key = (expected_group, config.expected_key) if expected_keys else None
     item_col_counts = _calc_item_col_counts(cases, key_order, config)
-    layout = _build_column_layout(config, key_order, item_col_counts, expected_count)
-    ranges = _block_ranges(layout)
+    layout = _build_column_layout(config, block_order, key_order, item_col_counts, expected_block_key, expected_keys)
+    ranges1, ranges2 = _block_ranges(layout)
     max_col = len(layout)
     w = HL_FIXED_WIDTH
+    num_header_rows = 3 if ranges1 else 2
 
-    result_cols = [col_off + i for i, (block, name, _, is_data) in enumerate(layout, start=1) if block == "result" and name.startswith("結果") and is_data]
+    result_cols = [col_off + i for i, L in enumerate(layout, start=1) if L[1] == "result" and L[3].startswith("結果") and L[5]]
+    # 結果ブロックが2階層（group==""）のとき、3行ヘッダでは結果①②③は2行目に書き block_row〜item_row で結合される。数式はその「値がある行」を参照する
+    result_block_group = next((L[0] for L in layout if L[1] == "result" and L[3].startswith("結果") and L[5]), None)
 
     start_row = offset_row
     table_stats_refs = []
+    ref_value_cells = None
     if reference:
         display = reference.strip() if isinstance(reference, str) else (reference.get("label") or reference.get("text") or "").strip()
         if display:
@@ -356,10 +518,7 @@ def _build_table_at_row(ws: Worksheet, cases: list[TestCase], config: ToolConfig
                 ws.merge_cells(start_row=start_row, start_column=2, end_row=start_row, end_column=w)
             stats_start = w - 3
             lr, vr = start_row + 1, start_row + 2
-            first_data_row = start_row + 6
-            last_data_row = first_data_row + len(cases) - 1
-            result_range = f"{get_column_letter(result_cols[0])}{first_data_row}:{get_column_letter(result_cols[-1])}{last_data_row}" if result_cols else ""
-            header_range = f"{get_column_letter(result_cols[0])}{start_row+5}:{get_column_letter(result_cols[-1])}{start_row+5}" if result_cols else ""
+            ref_value_cells = (vr, stats_start)
             for idx, label in enumerate(["総数", "OK", "NG", "-"]):
                 c = stats_start + idx
                 ws.cell(row=lr, column=c, value=label).font = font_header()
@@ -368,34 +527,27 @@ def _build_table_at_row(ws: Worksheet, cases: list[TestCase], config: ToolConfig
                 vc = ws.cell(row=vr, column=c)
                 vc.border = DEFAULT_BORDER
                 vc.alignment = Alignment(horizontal="center", vertical="center")
-                if idx == 0 and result_range:
-                    vc.value = f"=ROWS({result_range})*COUNTA({header_range})"
-                elif idx == 1 and result_range:
-                    vc.value = f'=COUNTIF({result_range},"OK")'
-                elif idx == 2 and result_range:
-                    vc.value = f'=COUNTIF({result_range},"NG")'
-                elif idx == 3 and result_range:
-                    vc.value = f'=COUNTIF({result_range},"無効")'
-                else:
-                    vc.value = 0
+                vc.value = 0
                 table_stats_refs.append((vr, c))
             start_row += 4
 
-    first_data_row = start_row + 2
-    _write_header_rows(ws, layout, ranges, start_row, col_off, config.expected_key)
+    first_data_row = start_row + num_header_rows
+    _write_header_rows(ws, layout, ranges1, ranges2, start_row, col_off, config.expected_key)
 
     footnotes_by_text, footnotes_order = {}, []
     for case_num, case in enumerate(cases, start=1):
         row_idx = first_data_row + case_num - 1
         result_idx = 0
-        for col_idx, (block, logical_name, display_name, is_data) in enumerate(layout, start=1):
+        raw = ""
+        for col_idx, L in enumerate(layout, start=1):
+            group, block_name, block_key, logical_name, display_name, is_data = L[0], L[1], L[2], L[3], L[4], L[5]
             if not is_data:
                 continue
             cell = ws.cell(row=row_idx, column=col_idx + col_off)
             val = None
-            if block == "test_id":
+            if block_name == "test_id":
                 val = str(case_num)
-            elif block == "result":
+            elif block_name == "result":
                 if logical_name == "確認者":
                     val = _str_val(case.execution_info.get("ExecutedBy") or case.execution_info.get("確認者"))
                 elif logical_name == "確認日":
@@ -404,8 +556,18 @@ def _build_table_at_row(ws: Worksheet, cases: list[TestCase], config: ToolConfig
                     val = case.get_result_for_index(result_idx)
                     result_idx += 1
             else:
-                raw = _str_val(case.blocks.get(block, {}).get(logical_name))
-                as_footnote = block == config.expected_key and (logical_name in case.footnote_keys.get(block, set()) or (config.use_expected_footnotes and len(raw) > EXPECTED_FOOTNOTE_THRESHOLD))
+                source_key = block_key
+                if block_name == config.expected_key:
+                    # expected は「グループ配下」「直下」を統合して1つの列セットにしているため、値は存在する方から拾う
+                    preferred = expected_block_key or ("", config.expected_key)
+                    picked = _get_expected_source_block_key(case, config.expected_key, preferred)
+                    if picked:
+                        source_key = picked
+                raw = _str_val(case.blocks.get(source_key, {}).get(logical_name))
+                as_footnote = block_name == config.expected_key and (
+                    logical_name in case.footnote_keys.get(source_key, set())
+                    or (config.use_expected_footnotes and len(raw) > EXPECTED_FOOTNOTE_THRESHOLD)
+                )
                 if as_footnote and raw:
                     if raw not in footnotes_by_text:
                         ref = f"※{len(footnotes_order)+1}"
@@ -417,8 +579,31 @@ def _build_table_at_row(ws: Worksheet, cases: list[TestCase], config: ToolConfig
             if val is not None:
                 cell.value = val
             cell.border = DEFAULT_BORDER
+            # 確認項目が空白のセルと、それに対応する確認結果のセルをグレーアウト
+            if block_name == config.expected_key and not raw:
+                cell.fill = _fill(EMPTY_EXPECTED_BG)
+                cell.font = Font(color=EMPTY_EXPECTED_FONT, size=DATA_FONT_SIZE)
+            elif block_name == "result" and logical_name.startswith("結果"):
+                idx = result_idx - 1
+                if 0 <= idx < len(expected_keys):
+                    preferred = expected_block_key or ("", config.expected_key)
+                    picked = _get_expected_source_block_key(case, config.expected_key, preferred)
+                    corresp = _str_val(case.blocks.get(picked, {}).get(expected_keys[idx])) if picked else ""
+                    if not corresp:
+                        cell.fill = _fill(EMPTY_EXPECTED_BG)
+                        cell.font = Font(color=EMPTY_EXPECTED_FONT, size=DATA_FONT_SIZE)
 
     last_data_row = first_data_row + len(cases) - 1
+    if ref_value_cells and result_cols:
+        vr, stats_start = ref_value_cells
+        # 結果①②③が実際に書かれているヘッダ行: 2階層（group==""）なら2行目(block_row)、それ以外は項目行
+        result_header_row = (start_row + 1) if (ranges1 and result_block_group == "") else (start_row + num_header_rows - 1)
+        result_range = f"{get_column_letter(result_cols[0])}{first_data_row}:{get_column_letter(result_cols[-1])}{last_data_row}"
+        header_range = f"{get_column_letter(result_cols[0])}{result_header_row}:{get_column_letter(result_cols[-1])}{result_header_row}"
+        ws.cell(row=vr, column=stats_start).value = f"=ROWS({result_range})*COUNTA({header_range})"
+        ws.cell(row=vr, column=stats_start + 1).value = f'=COUNTIF({result_range},"OK")'
+        ws.cell(row=vr, column=stats_start + 2).value = f'=COUNTIF({result_range},"NG")'
+        ws.cell(row=vr, column=stats_start + 3).value = f'=COUNTIF({result_range},"-")'
     footnote_start = last_data_row + 2
     if footnotes_order:
         for i, (ref, text) in enumerate(footnotes_order):
@@ -437,22 +622,25 @@ def _build_table_at_row(ws: Worksheet, cases: list[TestCase], config: ToolConfig
 
     for col_idx in range(1, max_col + col_off + 1):
         ws.column_dimensions[get_column_letter(col_idx)].width = 5
-    ws.row_dimensions[start_row].height = 13.5
-    ws.row_dimensions[start_row + 1].height = 13.5
-    _apply_cell_merges(ws, layout, first_data_row, last_data_row, col_off)
+    for r in range(start_row, start_row + num_header_rows):
+        ws.row_dimensions[r].height = 13.5
+    # 動的結合: 項目行（ヘッダ最終行）〜最終データ行を対象にする
+    item_row = start_row + num_header_rows - 1
+    _apply_cell_merges(ws, layout, item_row, last_data_row, col_off)
 
     for row_idx in range(start_row, last_data_row + 1):
         for col_idx in range(1 + col_off, max_col + col_off + 1):
             ws.cell(row=row_idx, column=col_idx).border = DEFAULT_BORDER
 
     data_font = font_data()
-    center_cols = {col_off + i for i, (block, _, _, is_data) in enumerate(layout, start=1) if is_data and (block == "test_id" or block == "result")}
+    center_cols = {col_off + i for i, L in enumerate(layout, start=1) if L[5] and (L[1] == "test_id" or L[1] == "result")}
     for row_idx in range(first_data_row, last_data_row + 1):
         for col_idx in range(1 + col_off, max_col + col_off + 1):
             cell = ws.cell(row=row_idx, column=col_idx)
             if isinstance(cell, MergedCell):
                 continue
-            cell.font = data_font
+            if cell.fill is None:
+                cell.font = data_font
             cell.alignment = Alignment(horizontal="center" if col_idx in center_cols else "left", vertical="center", wrap_text=True)
 
     for row_idx in range(first_data_row, last_data_row + 1):
